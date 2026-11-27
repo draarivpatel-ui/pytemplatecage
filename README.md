@@ -23,14 +23,15 @@ parallel risk through constructors, prototypes, `process`, and `require`.
 
 1. `audit_template` inspects untrusted text before another engine sees it. The
    iterative scanner recognizes Jinja2, Django, Nunjucks, Twig, Mustache,
-   Handlebars, Mako, EJS, Go template, and Python format-string constructs.
+   Handlebars, Mako, EJS, ERB, Freemarker, Velocity, Thymeleaf, Pug, Smarty,
+   Go template, and Python format-string constructs.
    It detects dunder traversal, sandbox escape objects, reflection primitives,
    server-side code tags, include and inheritance directives, raw HTML output,
    encoded or concatenated payload fragments, request parameter smuggling,
    resource exhaustion, malformed structure, and Python format-field traversal.
 2. `compile_template` and `render_template` provide a safe alternative when the
    application does not need a full template programming language. The renderer
-   implements a bounded Mustache subset using strict mapping key lookup. It
+   implements a bounded Mustache subset using strict exact-dict key lookup. It
    never calls `eval`, `exec`, `getattr`, arbitrary methods, or user objects.
    Underscore-prefixed path segments are rejected at compile time.
 
@@ -117,6 +118,17 @@ The auditor has explicit coverage for these classes of attack:
 - Mako and EJS server-side code tags, including `<% ... %>` and `<%! ... %>`.
 - Mustache and Handlebars partials such as `{{> partial }}` and delimiter
   mutation blocks.
+- Freemarker `<#...>` and `[#...]` directives, `<@...>` and `[@...]` macro
+  calls, Velocity `#set`, `#evaluate`, `#parse`, `#include`, method calls, and
+  bare class or runtime references such as `$x.class`.
+- Thymeleaf, Pug, OGNL, and expression-language braces such as `#{...}`,
+  `*{...}`, `@{...}`, `~{...}`, and `%{...}`, plus unescaped `th:utext`.
+- Smarty `{php}` and `{eval}` code directives.
+- Fullwidth Unicode forms of ASCII template delimiters and operators, which can
+  become active syntax if a downstream pipeline applies compatibility
+  normalization.
+- Arithmetic, concatenation, comparison, and boolean operator expressions that
+  prove template evaluation, including canonical probes such as `{{7*7}}`.
 - Raw HTML output through `{{{ ... }}}`, `{{& ... }}`, `|safe`, `|raw`,
   `{% autoescape false %}`, and `<%- ... %>` when the selected policy treats
   output as HTML.
@@ -152,7 +164,7 @@ print(result.stats.to_dict())
 
 Supported constructs:
 
-- `{{ user.name }}` mapping lookup
+- `{{ user.name }}` exact-dict mapping lookup
 - `{{ items.0 }}` sequence lookup with numeric path segments
 - `{{ this }}` inside a loop
 - `{{ root.user.name }}` explicit root lookup
@@ -174,23 +186,31 @@ Supported filters:
 | `escape_url` | percent encode the filtered scalar value |
 
 Values are data-only. Exact strings, integers, floats, booleans, and `None`
-can be rendered. Lists and tuples can be iterated. Mappings can be indexed by
-public string keys. Other objects are treated as missing values rather than
-invoked. Callable objects are never called.
+can be rendered. Exact lists and tuples can be iterated. Exact dicts can be
+indexed by public string keys. Mapping keys must themselves be exact strings or
+integers, and prototype escape segments such as `constructor` and `prototype`
+are rejected at compile time. Other objects, including mapping subclasses, are
+treated as missing values rather than invoked. Callable objects are never
+called. The top-level render data value must be an exact dict.
 
 Interpolation is automatically escaped according to policy:
 
 - `html` escapes `&`, `<`, `>`, double quote, and apostrophe.
 - `text` emits scalar text without HTML escaping.
-- `json` escapes strings for embedding inside a JSON string literal.
+- `json` escapes strings for embedding inside a JSON string literal and also
+  encodes `&`, `<`, and `>` as Unicode escapes so embedded JSON text cannot
+  close an HTML script element.
 
 The renderer is not a general Mustache implementation. Partials, delimiter
 mutation, raw output, lambdas, arbitrary sections, and dynamic filters are
-intentionally unsupported.
+intentionally unsupported. Scalar values and intermediate filter expansions
+larger than the configured output budget fail closed instead of being copied or
+repeatedly expanded before the final output check.
 
 ## Safe format strings
 
-`safe_format` is a bounded replacement for `str.format_map` for simple fields:
+`safe_format` is a bounded replacement for `str.format_map` for simple fields
+in an exact dict:
 
 ```python
 from pytemplatecage import safe_format
@@ -199,12 +219,14 @@ print(safe_format("Hello {name}", {"name": "Ada"}))
 print(safe_format("{name:{width}}", {"name": "Ada", "width": 8}))
 ```
 
-It supports escaped braces, simple mapping keys, `!s`, `!r`, `!a`, ordinary
-format specifications, and simple nested width fields. It rejects `.attribute`
-traversal, `[index]` traversal, private field names, unsupported objects,
+It supports escaped braces, simple exact-dict string or integer keys, `!s`,
+`!r`, `!a`, ordinary format specifications, and simple nested width fields. It
+rejects `.attribute` traversal, `[index]` traversal, private field names,
+unsupported objects,
 oversized widths, oversized precision, deep or malformed replacement fields,
-and output expansion beyond policy. It does not implement automatic field
-numbering because explicit mapping keys are safer and clearer.
+field count, replacement value size, resolved nested specification size, and
+output expansion beyond policy. It does not implement automatic field numbering
+because explicit mapping keys are safer and clearer.
 
 ## Policies and presets
 

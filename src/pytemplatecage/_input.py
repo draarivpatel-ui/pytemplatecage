@@ -43,6 +43,8 @@ def coerce_text(source: Any, max_bytes: int) -> Tuple[str, int]:
         raise TemplateCageError(ERROR_CODES["INVALID_POLICY"], "max_bytes must be a non-negative integer")
 
     if type(source) is str:
+        if len(source) > max_bytes:
+            raise TemplateCageError(ERROR_CODES["MAX_BYTES"], "template input exceeds max_bytes", 0)
         try:
             encoded = source.encode("utf-8")
         except UnicodeEncodeError as error:

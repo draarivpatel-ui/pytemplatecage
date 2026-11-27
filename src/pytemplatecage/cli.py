@@ -70,9 +70,15 @@ def _load_data(value: Optional[str]) -> dict:
     if value.startswith("@"):
         raw = _read_text(value[1:], _MAX_CLI_DATA_BYTES)
     try:
+        raw_bytes = len(raw.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise TemplateCageError(ERROR_CODES["CLI_INPUT"], "--data must be valid Unicode") from error
+    if len(raw) > _MAX_CLI_DATA_BYTES or raw_bytes > _MAX_CLI_DATA_BYTES:
+        raise TemplateCageError(ERROR_CODES["MAX_BYTES"], "--data exceeds the CLI byte limit")
+    try:
         data = json.loads(raw)
-    except (TypeError, ValueError) as error:
-        raise TemplateCageError(ERROR_CODES["CLI_INPUT"], "--data must be a JSON object or @path containing one") from error
+    except (TypeError, ValueError, RecursionError) as error:
+        raise TemplateCageError(ERROR_CODES["CLI_INPUT"], "--data must be a bounded JSON object or @path containing one") from error
     if type(data) is not dict:
         raise TemplateCageError(ERROR_CODES["CLI_INPUT"], "--data must decode to a JSON object")
     return data
@@ -129,9 +135,16 @@ def _command_render(args: argparse.Namespace) -> int:
     if args.json:
         _json_print(result.to_dict())
     else:
-        sys.stdout.write(neutralize_terminal(result.text))
-        if result.text:
-            sys.stdout.write("\n")
+        rendered = neutralize_terminal(result.text)
+        output_stream = getattr(sys.stdout, "buffer", None)
+        if output_stream is None:
+            sys.stdout.write(rendered)
+            if result.text:
+                sys.stdout.write("\n")
+        else:
+            output_stream.write(rendered.encode("utf-8"))
+            if result.text:
+                output_stream.write(b"\n")
     return 0
 
 

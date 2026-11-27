@@ -430,5 +430,116 @@ for index, case in enumerate(LOOP_CASES):
     setattr(GeneratedLoopDataTests, "test_loop_data_%03d" % index, make_loop(index, *case))
 
 
+class RendererBoundaryRegressionTests(TemplateCageTestCase):
+    def test_mapping_subclass_methods_are_not_invoked(self):
+        calls = []
+
+        class EvilMapping(dict):
+            def __getitem__(self, key):
+                calls.append("getitem")
+                raise KeyError(key)
+
+            def __len__(self):
+                calls.append("len")
+                return 1
+
+        result = render_template("[{{ user.name }}]", {"user": EvilMapping()}, preset="notification")
+        self.assertEqual(result.text, "[]")
+        self.assertEqual(calls, [])
+
+    def test_top_level_mapping_subclass_is_rejected(self):
+        class MappingSubclass(dict):
+            pass
+
+        with self.assertRaises(TemplateCageError) as caught:
+            render_template("hello", MappingSubclass())
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_INVALID_INPUT")
+
+    def test_deep_lookup_is_iterative(self):
+        depth = 1000
+        data = {}
+        current = data
+        for _index in range(depth - 1):
+            child = {}
+            current["n"] = child
+            current = child
+        current["n"] = "end"
+        source = "{{ " + ".".join(["n"] * depth) + " }}"
+        result = render_template(source, data, preset="notification", max_expression_length=3000)
+        self.assertEqual(result.text, "end")
+
+    def test_cyclic_context_does_not_recurse(self):
+        data = {}
+        data["self"] = data
+        result = render_template("[{{ self.self.self }}]", data, preset="notification")
+        self.assertEqual(result.text, "[]")
+
+    def test_json_mode_blocks_script_breakout(self):
+        policy = STRICT_POLICY.replace(escape_mode="json")
+        result = render_template("{{ x }}", {"x": "</script><script>alert(1)</script>&"}, policy=policy)
+        self.assertNotIn("</script>", result.text)
+        self.assertNotIn("<script>", result.text)
+        self.assertIn("\\u003c", result.text)
+
+    def test_long_sequence_index_does_not_raise_numeric_error(self):
+        source = "{{ items." + ("9" * 5000) + " }}"
+        result = render_template(source, {"items": ["x"]}, preset="notification", max_expression_length=6000)
+        self.assertEqual(result.text, "")
+
+    def test_repeated_escape_filter_expansion_is_bounded(self):
+        source = "{{ x" + "|escape_html" * 5 + " }}"
+        with self.assertRaises(TemplateCageError) as caught:
+            render_template(source, {"x": "<" * 50}, max_output_bytes=100)
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_MAX_OUTPUT_BYTES")
+
+    def test_oversized_numeric_filter_argument_is_typed_error(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            compile_template("{{ x|truncate:" + ("9" * 5000) + " }}", max_expression_length=6000)
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_INVALID_TEMPLATE")
+
+
+    def test_object_mapping_keys_are_rejected_without_equality_calls(self):
+        calls = []
+
+        class EvilKey:
+            def __eq__(self, other):
+                calls.append("eq")
+                return False
+
+            def __hash__(self):
+                return 42
+
+        with self.assertRaises(TemplateCageError) as caught:
+            render_template("{{ x }}", {EvilKey(): "bad", "x": "ok"})
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_UNSAFE_VALUE")
+        self.assertEqual(calls, [])
+
+
+    def test_prototype_escape_path_segments_are_rejected(self):
+        for source in ("{{ constructor }}", "{{ prototype }}", "{{ constructor.constructor }}"):
+            with self.assertRaises(TemplateCageError) as caught:
+                compile_template(source)
+            self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_JS_ESCAPE")
+
+
+    def test_huge_integer_scalar_is_typed_error(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            render_template("{{ x }}", {"x": 10 ** 5000})
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_UNSAFE_VALUE")
+
+
+    def test_default_filter_does_not_invoke_object_equality(self):
+        calls = []
+
+        class EvilValue:
+            def __eq__(self, other):
+                calls.append(other)
+                return True
+
+        result = render_template("[{{ x|default:'fallback' }}]", {"x": EvilValue()}, preset="notification")
+        self.assertEqual(result.text, "[]")
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

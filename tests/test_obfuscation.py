@@ -153,5 +153,19 @@ class KnownBypassRegressionTests(TemplateCageTestCase):
         self.assertIn("PYTEMPLATECAGE_OBFUSCATED_PAYLOAD", [finding.code for finding in report.findings])
 
 
+class UnicodeDelimiterRegressionTests(TemplateCageTestCase):
+    def test_fullwidth_jinja_delimiters(self):
+        self.assertUnsafeCode("｛｛7＊7｝｝", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD")
+
+    def test_fullwidth_dollar_delimiter(self):
+        self.assertUnsafeCode("＄{7*7}", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD")
+
+    def test_fullwidth_hash_delimiter(self):
+        self.assertUnsafeCode("＃{7*7}", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD")
+
+    def test_fullwidth_operator_inside_ascii_delimiters(self):
+        self.assertUnsafeCode("{{7＊7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,6 @@ import html
 import json
 import unicodedata
 from collections import namedtuple
-from collections.abc import Mapping
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
@@ -88,7 +87,7 @@ class CompiledTemplate(_CompiledBase):
                 raise ValueError("compiled template measurements must be non-negative integers")
         return tuple.__new__(cls, (frozen_nodes, frozen_variables, policy, source_bytes, max_depth, max_loop_depth))
 
-    def render(self, data: Mapping[str, Any]) -> TemplateRenderResult:
+    def render(self, data: dict) -> TemplateRenderResult:
         return _render_compiled(self, data)
 
     def to_dict(self) -> dict:
@@ -217,7 +216,10 @@ def _parse_filter_argument(raw: str) -> Any:
     if lowered in ("none", "null"):
         return None
     if value.isdigit():
-        number = int(value)
+        normalized = value.lstrip("0") or "0"
+        if len(normalized) > 6:
+            raise _template_error(ERROR_CODES["INVALID_TEMPLATE"], "numeric filter argument is too large")
+        number = int(normalized)
         if number > 100000:
             raise _template_error(ERROR_CODES["INVALID_TEMPLATE"], "numeric filter argument is too large")
         return number
@@ -229,6 +231,8 @@ def _validate_segment(segment: str) -> None:
         raise _template_error(ERROR_CODES["INVALID_TEMPLATE"], "variable path segments must be non-empty ASCII")
     if segment.startswith("_"):
         raise _template_error(ERROR_CODES["DUNDER_ACCESS"], "variable path segments must not start with an underscore")
+    if segment.lower() in ("constructor", "prototype"):
+        raise _template_error(ERROR_CODES["JS_ESCAPE"], "variable path segments must not reference prototype escape keys")
     for character in segment:
         if not (character.isalnum() or character == "_"):
             raise _template_error(ERROR_CODES["INVALID_TEMPLATE"], "variable path segments may contain only letters, digits, and underscores")
@@ -456,10 +460,21 @@ def compile_template(
     )
 
 
-def _mapping_lookup(value: Any, segment: str) -> Any:
+def _validate_mapping_keys(mapping: dict) -> None:
+    for key in mapping:
+        if type(key) not in (str, int):
+            raise _template_error(ERROR_CODES["UNSAFE_VALUE"], "mapping keys must be exact strings or integers")
+
+
+def _mapping_lookup(value: Any, segment: str, validated_mappings: Optional[set] = None) -> Any:
     if segment.startswith("_"):
         return _MISSING
-    if isinstance(value, Mapping):
+    if type(value) is dict:
+        identifier = id(value)
+        if validated_mappings is None or identifier not in validated_mappings:
+            _validate_mapping_keys(value)
+            if validated_mappings is not None:
+                validated_mappings.add(identifier)
         try:
             return value[segment]
         except KeyError:
@@ -467,13 +482,16 @@ def _mapping_lookup(value: Any, segment: str) -> Any:
         except Exception as error:
             raise _template_error(ERROR_CODES["UNSAFE_VALUE"], "mapping lookup failed for key " + segment) from error
     if type(value) in (list, tuple) and segment.isdigit():
-        index = int(segment)
+        normalized = segment.lstrip("0") or "0"
+        if len(normalized) > 10:
+            return _MISSING
+        index = int(normalized)
         if index < len(value):
             return value[index]
     return _MISSING
 
 
-def _lookup_path(path: Tuple[str, ...], contexts: Sequence[Any]) -> Any:
+def _lookup_path(path: Tuple[str, ...], contexts: Sequence[Any], validated_mappings: Optional[set] = None) -> Any:
     if not contexts:
         return _MISSING
     if path == ("this",):
@@ -489,7 +507,7 @@ def _lookup_path(path: Tuple[str, ...], contexts: Sequence[Any]) -> Any:
     else:
         value = _MISSING
         for context in reversed(contexts):
-            candidate = _mapping_lookup(context, path[0])
+            candidate = _mapping_lookup(context, path[0], validated_mappings)
             if candidate is not _MISSING:
                 value = candidate
                 break
@@ -497,7 +515,7 @@ def _lookup_path(path: Tuple[str, ...], contexts: Sequence[Any]) -> Any:
             return _MISSING
         remaining = path[1:]
     for segment in remaining:
-        value = _mapping_lookup(value, segment)
+        value = _mapping_lookup(value, segment, validated_mappings)
         if value is _MISSING:
             return _MISSING
     return value
@@ -515,7 +533,7 @@ def _truthy(value: Any) -> bool:
         return len(value) > 0
     if exact in (list, tuple):
         return len(value) > 0
-    if isinstance(value, Mapping):
+    if type(value) is dict:
         return len(value) > 0
     return False
 
@@ -526,6 +544,8 @@ def _scalar_text(value: Any) -> Any:
         return ""
     if exact is bool:
         return "true" if value else "false"
+    if exact is int and value.bit_length() > 13600:
+        raise _template_error(ERROR_CODES["UNSAFE_VALUE"], "integer values are too large")
     if exact in _SAFE_SCALARS:
         return str(value)
     return _MISSING
@@ -535,13 +555,13 @@ def _html_escape_once(value: str) -> str:
     return html.escape(value, quote=True)
 
 
-def _apply_filters(value: Any, filters: Tuple[Tuple[str, Any], ...]) -> Tuple[str, bool]:
+def _apply_filters(value: Any, filters: Tuple[Tuple[str, Any], ...], max_intermediate_chars: int) -> Tuple[str, bool]:
     missing = value is _MISSING
     current = value
     escaped_html = False
     for name, argument in filters:
         if name == "default":
-            if missing or current is None or current == "":
+            if missing or current is None or (type(current) is str and current == ""):
                 current = argument
                 missing = False
                 escaped_html = False
@@ -553,6 +573,8 @@ def _apply_filters(value: Any, filters: Tuple[Tuple[str, Any], ...]) -> Tuple[st
             if converted is _MISSING:
                 return "", False
             text = converted
+            if len(text) > max_intermediate_chars:
+                raise _template_error(ERROR_CODES["MAX_OUTPUT_BYTES"], "filter input exceeds the render output budget")
         if name == "upper":
             current = text.upper()
             escaped_html = False
@@ -581,11 +603,15 @@ def _apply_filters(value: Any, filters: Tuple[Tuple[str, Any], ...]) -> Tuple[st
         else:
             raise _template_error(ERROR_CODES["INVALID_TEMPLATE"], "unknown render filter: " + name)
         missing = False
+        if type(current) is str and len(current) > max_intermediate_chars:
+            raise _template_error(ERROR_CODES["MAX_OUTPUT_BYTES"], "filter expansion exceeds the render output budget")
     if missing:
         return "", False
     converted = _scalar_text(current)
     if converted is _MISSING:
         return "", False
+    if len(converted) > max_intermediate_chars:
+        raise _template_error(ERROR_CODES["MAX_OUTPUT_BYTES"], "filter result exceeds the render output budget")
     return converted, escaped_html
 
 
@@ -593,7 +619,8 @@ def _escape_output(value: str, mode: str) -> str:
     if mode == "html":
         return _html_escape_once(value)
     if mode == "json":
-        return json.dumps(value, ensure_ascii=True)[1:-1]
+        escaped = json.dumps(value, ensure_ascii=True)[1:-1]
+        return escaped.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
     return value
 
 
@@ -606,17 +633,21 @@ class _Frame(object):
         self.item_index = 0
 
 
-def _render_compiled(compiled: CompiledTemplate, data: Mapping[str, Any]) -> TemplateRenderResult:
-    if not isinstance(data, Mapping):
-        raise TemplateCageError(ERROR_CODES["INVALID_INPUT"], "render data must be a mapping")
+def _render_compiled(compiled: CompiledTemplate, data: dict) -> TemplateRenderResult:
+    if type(data) is not dict:
+        raise TemplateCageError(ERROR_CODES["INVALID_INPUT"], "render data must be an exact dict")
     policy = compiled.policy
     output = []  # type: List[str]
     output_bytes = 0
     iterations_left = policy.max_iterations
+    _validate_mapping_keys(data)
+    validated_mappings = {id(data)}  # type: set
     contexts = [data]
     frames = [_Frame(compiled.nodes)]
 
-    def emit_chunk(chunk: str) -> int:
+    def emit_chunk(chunk: str, output_bytes_before: int) -> int:
+        if len(chunk) + output_bytes_before > policy.max_output_bytes:
+            raise TemplateCageError(ERROR_CODES["MAX_OUTPUT_BYTES"], "render output exceeds max_output_bytes")
         try:
             return len(chunk.encode("utf-8"))
         except UnicodeEncodeError as error:
@@ -644,16 +675,18 @@ def _render_compiled(compiled: CompiledTemplate, data: Mapping[str, Any]) -> Tem
         if kind == "text":
             chunk = node[1]
         elif kind == "var":
-            value = _lookup_path(node[1], contexts)
+            value = _lookup_path(node[1], contexts, validated_mappings)
             if value is _MISSING and policy.strict_variables:
                 raise TemplateCageError(ERROR_CODES["MISSING_VARIABLE"], "missing variable: " + ".".join(node[1]), node[3])
-            filtered, already_html_safe = _apply_filters(value, node[2])
+            filtered, already_html_safe = _apply_filters(value, node[2], policy.max_output_bytes)
+            if len(filtered) + output_bytes > policy.max_output_bytes:
+                raise TemplateCageError(ERROR_CODES["MAX_OUTPUT_BYTES"], "render output exceeds max_output_bytes")
             if policy.escape_mode == "html" and already_html_safe:
                 chunk = filtered
             else:
                 chunk = _escape_output(filtered, policy.escape_mode)
         elif kind in ("if", "unless"):
-            value = _lookup_path(node[1], contexts)
+            value = _lookup_path(node[1], contexts, validated_mappings)
             if value is _MISSING and policy.strict_variables:
                 raise TemplateCageError(ERROR_CODES["MISSING_VARIABLE"], "missing variable: " + ".".join(node[1]), node[4])
             truth = _truthy(value)
@@ -661,7 +694,7 @@ def _render_compiled(compiled: CompiledTemplate, data: Mapping[str, Any]) -> Tem
             frames.append(_Frame(node[3] if use_else else node[2]))
             continue
         elif kind == "each":
-            value = _lookup_path(node[1], contexts)
+            value = _lookup_path(node[1], contexts, validated_mappings)
             if value is _MISSING and policy.strict_variables:
                 raise TemplateCageError(ERROR_CODES["MISSING_VARIABLE"], "missing variable: " + ".".join(node[1]), node[4])
             if type(value) in (list, tuple) and len(value) > 0:
@@ -677,7 +710,7 @@ def _render_compiled(compiled: CompiledTemplate, data: Mapping[str, Any]) -> Tem
             raise TemplateCageError(ERROR_CODES["INVALID_TEMPLATE"], "unknown compiled node")
 
         if chunk:
-            output_bytes += emit_chunk(chunk)
+            output_bytes += emit_chunk(chunk, output_bytes)
             if output_bytes > policy.max_output_bytes:
                 raise TemplateCageError(ERROR_CODES["MAX_OUTPUT_BYTES"], "render output exceeds max_output_bytes")
             output.append(chunk)
@@ -689,7 +722,7 @@ def _render_compiled(compiled: CompiledTemplate, data: Mapping[str, Any]) -> Tem
 
 def render_template(
     source: Any,
-    data: Mapping[str, Any],
+    data: dict,
     *,
     policy: Optional[TemplatePolicy] = None,
     preset: Optional[str] = None,

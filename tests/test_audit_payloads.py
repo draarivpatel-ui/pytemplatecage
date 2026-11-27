@@ -293,5 +293,180 @@ class RequestSmugglingTests(TemplateCageTestCase):
         self.assertIn("PYTEMPLATECAGE_FORMAT_TRAVERSAL", [finding.code for finding in report.findings])
 
 
+class ExpressionEvaluationRegressionTests(TemplateCageTestCase):
+    def test_jinja_arithmetic_probe(self):
+        self.assertUnsafeCode("{{7*7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_jinja_whitespace_arithmetic_probe(self):
+        self.assertUnsafeCode("{{\n\t7*7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_jinja_tilde_concat_probe(self):
+        self.assertUnsafeCode("{{7~7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_percent_format_probe(self):
+        self.assertUnsafeCode("{{'%s' % x}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_boolean_expression_probe(self):
+        self.assertUnsafeCode("{{ true and 7 }}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_comparison_expression_probe(self):
+        self.assertUnsafeCode("{{ x == 7 }}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_private_attribute_probe(self):
+        self.assertUnsafeCode("{{ x._TemplateReference__context }}", "PYTEMPLATECAGE_DUNDER_ACCESS")
+
+    def test_qualname_probe(self):
+        self.assertUnsafeCode("{{ x.__qualname__ }}", "PYTEMPLATECAGE_DUNDER_ACCESS")
+
+    def test_annotations_probe(self):
+        self.assertUnsafeCode("{{ x.__annotations__ }}", "PYTEMPLATECAGE_DUNDER_ACCESS")
+
+    def test_format_nested_spec_probe(self):
+        self.assertUnsafeCode("{0:{1}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION")
+
+    def test_attribute_function_probe(self):
+        self.assertUnsafeCode("{{attribute(x, '__class__')}}", "PYTEMPLATECAGE_ATTR_FILTER")
+
+    def test_selectattr_probe(self):
+        self.assertUnsafeCode("{{x|selectattr('__class__')}}", "PYTEMPLATECAGE_ATTR_FILTER")
+
+    def test_long_decimal_width_fails_closed_without_exception(self):
+        report = audit_template("{x:" + ("9" * 5000) + "}", max_expression_length=6000)
+        self.assertFalse(report.safe)
+        self.assertIn("PYTEMPLATECAGE_FORMAT_WIDTH", [finding.code for finding in report.findings])
+
+
+MULTI_ENGINE_REGRESSION_PAYLOADS = [
+    ("<%= 7*7 %>", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("<%= File.read('/etc/passwd') %>", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("#{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("*{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("@{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("~{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("#set($x=7*7)", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#evaluate('7*7')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#parse('/etc/passwd')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#include('/etc/passwd')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<#assign x=7*7>", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<#include 'secret'>", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<@bookmark />", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("{php}system('id'){/php}", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("{include file='secret'}", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("{% embed 'x' %}", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("{% use 'x' %}", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("{{define 'x'}}", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("{{block 'x' .}}", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("[#assign x=7*7]", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("[@bookmark /]", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("%{#context['x']=false}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("$user.getName()", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("{eval var=$x}", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("#{new java.lang.String('x')}", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+]
+
+
+class GeneratedMultiEngineRegressionTests(TemplateCageTestCase):
+    pass
+
+
+def make_multi_engine(index, template, code):
+    def test(self):
+        self.assertUnsafeCode(template, code)
+    return test
+
+
+for index, case in enumerate(MULTI_ENGINE_REGRESSION_PAYLOADS):
+    setattr(GeneratedMultiEngineRegressionTests, "test_multi_engine_%03d" % index, make_multi_engine(index, *case))
+
+
+class VelocityReferenceRegressionTests(TemplateCageTestCase):
+    def test_bare_class_reference(self):
+        self.assertUnsafeCode("$x.class", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE")
+
+    def test_method_chain_class_reference(self):
+        self.assertUnsafeCode("$x.foo().class", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE")
+
+    def test_runtime_forname_reference(self):
+        self.assertUnsafeCode("$x.getClass().forName('java.lang.Runtime')", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE")
+
+    def test_plain_velocity_reference_is_safe(self):
+        self.assertSafe("$user.name")
+
+    def test_quiet_velocity_class_reference(self):
+        self.assertUnsafeCode("$!x.class", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE")
+
+    def test_formal_quiet_velocity_class_reference(self):
+        self.assertUnsafeCode("$!{x.class}", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE")
+
+
+class ConservativeBoundaryRegressionTests(TemplateCageTestCase):
+    def test_thymeleaf_utext_is_raw_html(self):
+        self.assertUnsafeCode("th:utext=\"${x}\"", "PYTEMPLATECAGE_RAW_HTML")
+
+    def test_benign_freemarker_control_is_safe(self):
+        self.assertSafe("<#if user>ok</#if>")
+
+    def test_fullwidth_natural_language_without_template_context_is_safe(self):
+        self.assertSafe("こんにちは、世界。")
+
+    def test_fullwidth_plain_letters_without_template_context_are_safe(self):
+        self.assertSafe("Hello ａｄａ")
+
+    def test_broad_words_inside_string_literals_are_safe(self):
+        self.assertSafe("{{ 'class' }}")
+        self.assertSafe("{{ 'format' }}")
+
+
+INITIAL_BYPASS_REGRESSION_PAYLOADS = [
+    ("{{7*7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{ 7 * 7 }}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{\n\t7*7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{7//7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{7%7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{7+7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{7-7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{7==7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{ true and 7 }}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{{x._TemplateReference__context}}", "PYTEMPLATECAGE_DUNDER_ACCESS"),
+    ("{{x.__qualname__}}", "PYTEMPLATECAGE_DUNDER_ACCESS"),
+    ("{{x.__annotations__}}", "PYTEMPLATECAGE_DUNDER_ACCESS"),
+    ("{{'%s' % x}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("{0:{1}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("${7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("<%= 7*7 %>", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("<%= File.read('/etc/passwd') %>", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("#{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("*{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("@{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("~{7*7}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+    ("#set($x=7*7)", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#set($x=\"\")$x.class", "PYTEMPLATECAGE_EXECUTION_PRIMITIVE"),
+    ("#evaluate('7*7')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#parse('/etc/passwd')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("#include('/etc/passwd')", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<#assign x=7*7>", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<#include 'secret'>", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("<@bookmark />", "PYTEMPLATECAGE_DANGEROUS_DIRECTIVE"),
+    ("｛｛7＊7｝｝", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD"),
+    ("＄{7*7}", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD"),
+    ("＃{7*7}", "PYTEMPLATECAGE_OBFUSCATED_PAYLOAD"),
+    ("{{7＊7}}", "PYTEMPLATECAGE_EXPRESSION_EVALUATION"),
+]
+
+
+class GeneratedInitialBypassRegressionTests(TemplateCageTestCase):
+    pass
+
+
+def make_initial_bypass(index, template, code):
+    def test(self):
+        self.assertUnsafeCode(template, code)
+    return test
+
+
+for index, case in enumerate(INITIAL_BYPASS_REGRESSION_PAYLOADS):
+    setattr(GeneratedInitialBypassRegressionTests, "test_initial_bypass_%03d" % index, make_initial_bypass(index, *case))
+
+
 if __name__ == "__main__":
     unittest.main()

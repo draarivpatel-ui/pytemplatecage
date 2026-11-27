@@ -15,10 +15,16 @@ PYTHON_DUNDER_TOKENS = frozenset((
     "__globals__", "__builtins__", "__import__", "__init__", "__dict__",
     "__code__", "__closure__", "__func__", "__self__", "__module__",
     "__loader__", "__spec__", "__reduce__", "__getattribute__",
+    "__qualname__", "__annotations__", "__defaults__", "__kwdefaults__",
+    "__get__", "__set__", "__delete__", "__call__", "__wrapped__",
+    "__signature__", "__text_signature__", "__cause__", "__context__",
+    "__traceback__",
 ))
 PYTHON_EXECUTION_TOKENS = frozenset((
     "eval", "exec", "compile", "getattr", "setattr", "delattr",
-    "importlib", "subprocess", "popen", "system",
+    "importlib", "subprocess", "popen", "system", "format",
+    "runtime", "getruntime", "processbuilder", "forname", "newinstance",
+    "getclass", "classloader", "class", "new",
 ))
 PYTHON_SANDBOX_TOKENS = frozenset((
     "cycler", "joiner", "namespace", "lipsum", "self", "request",
@@ -29,11 +35,26 @@ JS_ESCAPE_TOKENS = frozenset((
     "mainmodule", "require", "function", "reflect", "proxy", "child_process",
 ))
 DANGEROUS_STATEMENT_WORDS = frozenset((
-    "include", "extends", "import", "from", "macro", "set", "call", "raw", "load", "module", "apply", "do",
+    "include", "extends", "import", "from", "macro", "set", "call", "raw", "load", "module", "apply", "do", "embed", "use",
 ))
 BLOCK_OPEN_WORDS = frozenset((
     "if", "for", "block", "macro", "with", "filter", "call", "raw", "autoescape", "unless", "each", "apply",
 ))
+VELOCITY_DANGEROUS_DIRECTIVES = frozenset((
+    "set", "evaluate", "parse", "include", "macro", "define", "literal",
+))
+VELOCITY_DANGEROUS_SEGMENTS = frozenset((
+    "class", "getclass", "forname", "runtime", "getruntime", "processbuilder",
+    "exec", "system", "classloader", "newinstance",
+))
+FREEMARKER_DANGEROUS_WORDS = frozenset((
+    "assign", "global", "local", "setting", "include", "import", "macro",
+    "function", "nested", "visit", "recurse", "fallback", "attempt", "recover",
+))
+SMARTY_CRITICAL_WORDS = frozenset(("php", "eval"))
+SMARTY_DANGEROUS_WORDS = frozenset(("include", "insert", "fetch", "assign"))
+BROAD_STRING_LITERAL_TOKENS = frozenset(("class", "new", "format"))
+FULLWIDTH_STRUCTURAL_CHARS = frozenset("{}<>$#%@[]()\\'\"`_|:;=+-*/~^!?")
 
 _FindingBase = namedtuple("TemplateFinding", ("code", "severity", "message", "offset", "detail"))
 
@@ -309,11 +330,62 @@ def _contains_obfuscated_danger(pieces: Sequence[str]) -> bool:
     for candidate in candidates:
         lowered = candidate.lower()
         tokens = set(token for token, _start, _end in _identifier_tokens(lowered))
-        if tokens & (PYTHON_DUNDER_TOKENS | PYTHON_EXECUTION_TOKENS | PYTHON_SANDBOX_TOKENS | JS_ESCAPE_TOKENS):
+        dangerous_tokens = tokens & (PYTHON_DUNDER_TOKENS | PYTHON_EXECUTION_TOKENS | PYTHON_SANDBOX_TOKENS | JS_ESCAPE_TOKENS)
+        if dangerous_tokens - BROAD_STRING_LITERAL_TOKENS:
             return True
         if "__class__" in lowered or "__globals__" in lowered or "__proto__" in lowered:
             return True
     return False
+
+
+def _normalize_fullwidth_ascii(text: str) -> str:
+    if not any(ord(character) == 0x3000 or 0xFF01 <= ord(character) <= 0xFF5E for character in text):
+        return text
+    characters = []  # type: List[str]
+    for character in text:
+        codepoint = ord(character)
+        if codepoint == 0x3000:
+            characters.append(" ")
+        elif 0xFF01 <= codepoint <= 0xFF5E:
+            characters.append(chr(codepoint - 0xFEE0))
+        else:
+            characters.append(character)
+    return "".join(characters)
+
+
+def _fullwidth_normalization_is_relevant(text: str, active_template_context: bool) -> bool:
+    for character in text:
+        codepoint = ord(character)
+        if not 0xFF01 <= codepoint <= 0xFF5E:
+            continue
+        normalized = chr(codepoint - 0xFEE0)
+        if normalized in ("{", "}", "<", ">", "$", "#", "%", "@", "[", "]"):
+            return True
+        if active_template_context and (normalized in FULLWIDTH_STRUCTURAL_CHARS or normalized.isalnum() or normalized == "_"):
+            return True
+    return False
+
+
+def _decimal_exceeds(digits: str, limit: int) -> bool:
+    normalized = digits.lstrip("0") or "0"
+    if len(normalized) > 10:
+        return True
+    return int(normalized) > limit
+
+
+def _expression_evaluation_offset(masked: str, tokens: Sequence[Tuple[str, int, int]]) -> Optional[int]:
+    for index, character in enumerate(masked):
+        if character in "*/%+<>-~":
+            return index
+        if character == "=":
+            previous = masked[index - 1] if index > 0 else ""
+            following = masked[index + 1] if index + 1 < len(masked) else ""
+            if following == "=" or previous not in "=!<>":
+                return index
+    for token, start, _end in tokens:
+        if token in ("and", "or", "not"):
+            return start
+    return None
 
 
 def _analyze_expression(expression: str, offset: int, sink: _FindingSink, policy: TemplatePolicy) -> None:
@@ -325,31 +397,42 @@ def _analyze_expression(expression: str, offset: int, sink: _FindingSink, policy
     if unterminated_strings:
         sink.add(ERROR_CODES["INVALID_TEMPLATE"], "medium", "expression contains an unterminated string literal", offset)
 
+    evaluation_index = _expression_evaluation_offset(lowered, tokens)
+    if evaluation_index is not None:
+        sink.add(
+            ERROR_CODES["EXPRESSION_EVALUATION"],
+            "high",
+            "operator expression proves server-side template evaluation",
+            offset + evaluation_index,
+        )
+
     for token, start, end in tokens:
         absolute = offset + start
         if token in PYTHON_DUNDER_TOKENS:
             sink.add(ERROR_CODES["DUNDER_ACCESS"], "critical", "Python dunder or subclass traversal token: " + token, absolute)
+        elif token in JS_ESCAPE_TOKENS:
+            sink.add(ERROR_CODES["JS_ESCAPE"], "critical", "JavaScript prototype or process escape token: " + token, absolute)
+        elif len(token) > 1 and token.startswith("_"):
+            sink.add(ERROR_CODES["DUNDER_ACCESS"], "critical", "private attribute traversal token: " + token, absolute)
         elif token in PYTHON_EXECUTION_TOKENS:
             sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "Python execution or reflection primitive: " + token, absolute)
         elif token in PYTHON_SANDBOX_TOKENS:
             sink.add(ERROR_CODES["SANDBOX_ESCAPE"], "high", "template sandbox escape object: " + token, absolute)
-        elif token in JS_ESCAPE_TOKENS:
-            sink.add(ERROR_CODES["JS_ESCAPE"], "critical", "JavaScript prototype or process escape token: " + token, absolute)
         elif token == "open" and _call_like(lowered, end):
             sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "file open execution primitive", absolute)
         elif token in ("include", "source", "extends", "import", "macro", "load") and _call_like(lowered, end):
             sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "dangerous template include or import function: " + token, absolute)
 
     for name, pipe_index in _filter_names_after_pipes(lowered):
-        if name == "attr":
-            sink.add(ERROR_CODES["ATTR_FILTER"], "critical", "Jinja attr filter enables attribute traversal", offset + pipe_index)
+        if name in ("attr", "attribute", "selectattr", "rejectattr"):
+            sink.add(ERROR_CODES["ATTR_FILTER"], "critical", "dynamic attribute filter enables attribute traversal", offset + pipe_index)
         if name in ("safe", "raw") and policy.flag_raw_html:
             sink.add(ERROR_CODES["RAW_HTML"], "high", "unescaped output filter in HTML context", offset + pipe_index)
 
-    if "attr" in token_names:
+    if "attr" in token_names or "attribute" in token_names:
         for token, start, end in tokens:
-            if token == "attr" and _call_like(lowered, end):
-                sink.add(ERROR_CODES["ATTR_FILTER"], "critical", "attr() enables attribute traversal", offset + start)
+            if token in ("attr", "attribute") and _call_like(lowered, end):
+                sink.add(ERROR_CODES["ATTR_FILTER"], "critical", "dynamic attribute function enables attribute traversal", offset + start)
 
     compact = "".join(character for character in lowered if character not in " \t\r\n")
     if "request.args" in compact or "request.values" in compact:
@@ -422,7 +505,15 @@ def _scan_tags(text: str, policy: TemplatePolicy, sink: _FindingSink) -> List[_T
             kind, opener_length, closer = "comment", 2, "#}"
         elif text.startswith("<%", index):
             kind, opener_length, closer = "mako", 2, "%>"
+        elif text.startswith("<#", index) or text.startswith("[#", index):
+            kind, opener_length, closer = "freemarker", 2, ">" if text[index] == "<" else "]"
+        elif text.startswith("<@", index) or text.startswith("[@", index):
+            kind, opener_length, closer = "freemarker_macro", 2, ">" if text[index] == "<" else "]"
+        elif text.startswith("$!{", index):
+            kind, opener_length, closer, balanced = "dollar", 3, "}", True
         elif text.startswith("${", index):
+            kind, opener_length, closer, balanced = "dollar", 2, "}", True
+        elif text.startswith(("#{", "*{", "@{", "~{", "%{"), index):
             kind, opener_length, closer, balanced = "dollar", 2, "}", True
         if kind is None:
             index += 1
@@ -481,6 +572,7 @@ def _split_format_field(field: str) -> Tuple[str, str, str]:
 def _scan_format_spec_bounds(spec: str, offset: int, sink: _FindingSink, policy: TemplatePolicy) -> None:
     index = 0
     nested = 0
+    precision_context = False
     while index < len(spec):
         character = spec[index]
         if character == "{":
@@ -491,15 +583,18 @@ def _scan_format_spec_bounds(spec: str, offset: int, sink: _FindingSink, policy:
             nested = max(0, nested - 1)
             index += 1
             continue
+        if nested == 0 and character == ".":
+            precision_context = True
+            index += 1
+            continue
         if nested == 0 and character.isdigit():
             end = index + 1
             while end < len(spec) and spec[end].isdigit():
                 end += 1
-            value = int(spec[index:end])
-            precision_context = "." in spec[:index]
-            if precision_context and value > policy.max_format_precision:
+            digits = spec[index:end]
+            if precision_context and _decimal_exceeds(digits, policy.max_format_precision):
                 sink.add(ERROR_CODES["FORMAT_PRECISION"], "high", "format precision exceeds max_format_precision", offset + index)
-            elif not precision_context and value > policy.max_format_width:
+            elif not precision_context and _decimal_exceeds(digits, policy.max_format_width):
                 sink.add(ERROR_CODES["FORMAT_WIDTH"], "high", "format width exceeds max_format_width", offset + index)
             index = end
         else:
@@ -546,8 +641,15 @@ def _scan_format_fields(
         if len(field) > policy.max_expression_length:
             sink.add(ERROR_CODES["MAX_EXPRESSION_LENGTH"], "critical", "format expression exceeds max_expression_length", start)
         name, _conversion, spec = _split_format_field(field)
+        first = name.strip().split(None, 1)[0].lower() if name.strip() else ""
+        if first in SMARTY_CRITICAL_WORDS:
+            sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "Smarty server-side code directive: " + first, start)
+        elif first in SMARTY_DANGEROUS_WORDS:
+            sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Smarty server-side directive: " + first, start)
         if "." in name or "[" in name or "]" in name:
             sink.add(ERROR_CODES["FORMAT_TRAVERSAL"], "critical", "Python format field traverses attributes or indexes", start)
+        if "{" in spec or "}" in spec:
+            sink.add(ERROR_CODES["EXPRESSION_EVALUATION"], "high", "nested replacement field in a format specification", start)
         _scan_format_spec_bounds(spec, start, sink, policy)
         _analyze_expression(name, start + 1, sink, policy)
         index = end
@@ -616,12 +718,10 @@ def _process_structure(
 def _strip_whitespace_control(content: str) -> str:
     start = 0
     end = len(content)
-    while start < end and content[start] in " \t\r\n":
-        start += 1
     if start < end and content[start] in ("-", "+"):
         start += 1
-        while start < end and content[start] in " \t\r\n":
-            start += 1
+    while start < end and content[start] in " \t\r\n":
+        start += 1
     while end > start and content[end - 1] in " \t\r\n":
         end -= 1
     if end > start and content[end - 1] in ("-", "+"):
@@ -644,7 +744,9 @@ def _analyze_tag(tag: _Tag, sink: _FindingSink, policy: TemplatePolicy) -> str:
             sink.add(ERROR_CODES["RAW_HTML"], "high", "triple Mustache emits unescaped HTML", tag.offset)
         _analyze_expression(stripped, tag.offset + 3, sink, policy)
     elif tag.kind == "jinja_expr":
-        if stripped.startswith(">"):
+        if stripped.startswith(("#", "^", "/")):
+            _analyze_expression(stripped[1:], tag.offset + leading + 1, sink, policy)
+        elif stripped.startswith(">"):
             sink.add(ERROR_CODES["PARTIAL_INCLUDE"], "high", "Mustache partial include directive", tag.offset + leading)
             _analyze_expression(stripped[1:], tag.offset + leading + 1, sink, policy)
         elif stripped.startswith("&"):
@@ -655,8 +757,9 @@ def _analyze_tag(tag: _Tag, sink: _FindingSink, policy: TemplatePolicy) -> str:
             sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Mustache delimiter mutation directive", tag.offset + leading)
         else:
             lowered = stripped.lower()
-            if lowered == "template" or lowered.startswith("template "):
-                sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Go template include directive", tag.offset + leading)
+            first = lowered.split(None, 1)[0] if lowered else ""
+            if first in ("template", "define", "block"):
+                sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Go template include or definition directive", tag.offset + leading)
             _analyze_expression(stripped, tag.offset + leading, sink, policy)
     elif tag.kind == "statement":
         word = _analyze_statement(content, tag.offset + 2, sink, policy)
@@ -664,7 +767,20 @@ def _analyze_tag(tag: _Tag, sink: _FindingSink, policy: TemplatePolicy) -> str:
         _analyze_expression(stripped, tag.offset + leading, sink, policy)
     elif tag.kind == "dollar":
         _analyze_expression(stripped, tag.offset + 2, sink, policy)
+    elif tag.kind == "freemarker_macro":
+        sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Freemarker macro call", tag.offset)
+        _analyze_expression(stripped, tag.offset + 2, sink, policy)
+    elif tag.kind == "freemarker":
+        word = _first_word(content)
+        control_word = word[1:] if word.startswith("/") else word
+        control_words = ("if", "elseif", "else", "list", "items", "sep", "switch", "case", "break", "continue")
+        if word in FREEMARKER_DANGEROUS_WORDS:
+            sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "critical", "Freemarker dangerous server-side directive: " + word, tag.offset)
+        elif word and control_word not in control_words:
+            sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "high", "Freemarker custom or unknown server-side directive: " + word, tag.offset)
+        _analyze_expression(stripped, tag.offset + 2, sink, policy)
     elif tag.kind == "mako":
+        sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "server-side code execution tag", tag.offset)
         lowered = stripped.lower()
         if lowered.startswith("!"):
             sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], "critical", "Mako module-level code declaration", tag.offset + leading)
@@ -676,9 +792,69 @@ def _analyze_tag(tag: _Tag, sink: _FindingSink, policy: TemplatePolicy) -> str:
         elif lowered.startswith("="):
             _analyze_expression(stripped[1:], tag.offset + leading + 1, sink, policy)
         else:
-            sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "server-side code execution tag", tag.offset)
             _analyze_expression(stripped, tag.offset + leading, sink, policy)
     return word
+
+
+def _scan_velocity_constructs(text: str, occupied: bytearray, sink: _FindingSink, policy: TemplatePolicy) -> None:
+    index = 0
+    length = len(text)
+    while index < length:
+        if occupied[index]:
+            index += 1
+            continue
+        character = text[index]
+        if character == "#" and (index == 0 or text[index - 1] in " \t\r\n"):
+            cursor = index + 1
+            while cursor < length and (text[cursor].isalpha() or text[cursor] == "_"):
+                cursor += 1
+            word = text[index + 1:cursor].lower()
+            if word in VELOCITY_DANGEROUS_DIRECTIVES:
+                line_end = text.find("\n", cursor)
+                if line_end < 0:
+                    line_end = length
+                severity = "critical" if word in ("evaluate", "define", "macro") else "high"
+                sink.add(ERROR_CODES["DANGEROUS_DIRECTIVE"], severity, "Velocity server-side directive: " + word, index)
+                if line_end - index > policy.max_expression_length:
+                    sink.add(ERROR_CODES["MAX_EXPRESSION_LENGTH"], "critical", "Velocity directive exceeds max_expression_length", index)
+                    line_end = index + policy.max_expression_length
+                _analyze_expression(text[index:line_end], index, sink, policy)
+                index = cursor
+                continue
+        if character == "$":
+            cursor = index + 1
+            if cursor < length and text[cursor] == "!":
+                cursor += 1
+            if cursor < length and text[cursor] == "{":
+                index += 1
+                continue
+            if cursor < length and (text[cursor].isalpha() or text[cursor] == "_"):
+                first_end = cursor + 1
+                while first_end < length and (text[first_end].isalnum() or text[first_end] == "_"):
+                    first_end += 1
+                segments = [text[cursor:first_end].lower()]
+                cursor = first_end
+                method_invocation = cursor < length and text[cursor] == "("
+                while cursor < length and text[cursor] == "." and not method_invocation:
+                    cursor += 1
+                    start = cursor
+                    while cursor < length and (text[cursor].isalnum() or text[cursor] == "_"):
+                        cursor += 1
+                    if cursor == start:
+                        break
+                    segments.append(text[start:cursor].lower())
+                    lookahead = cursor
+                    while lookahead < length and text[lookahead] in " \t":
+                        lookahead += 1
+                    if lookahead < length and text[lookahead] == "(":
+                        method_invocation = True
+                        cursor = lookahead
+                        break
+                if method_invocation or (len(segments) > 1 and any(segment in VELOCITY_DANGEROUS_SEGMENTS for segment in segments[1:])):
+                    sink.add(ERROR_CODES["EXECUTION_PRIMITIVE"], "critical", "Velocity method invocation or class traversal reference", index)
+                index = max(cursor, index + 1)
+                continue
+        index += 1
 
 
 def _error_report(error: TemplateCageError, policy: TemplatePolicy) -> TemplateAuditReport:
@@ -709,7 +885,14 @@ def audit_template(
         return _error_report(error, resolved_policy)
 
     sink = _FindingSink(resolved_policy.max_findings)
+    original_text = text
+    normalized_text = _normalize_fullwidth_ascii(text)
+    normalization_changed = normalized_text != text
+    if normalization_changed:
+        text = normalized_text
     tags = _scan_tags(text, resolved_policy, sink)
+    if normalization_changed and _fullwidth_normalization_is_relevant(original_text, bool(tags) or "{" in text):
+        sink.add(ERROR_CODES["OBFUSCATED_PAYLOAD"], "critical", "fullwidth Unicode characters can normalize into template syntax", 0)
     depth_state = {"max_depth": 0, "max_loop_depth": 0}
     jinja_stack = []  # type: List[Tuple[str, int]]
     mustache_stack = []  # type: List[Tuple[str, int]]
@@ -729,6 +912,13 @@ def audit_template(
         end = min(len(text), tag.end)
         if end > start:
             occupied[start:end] = b"\x01" * (end - start)
+    _scan_velocity_constructs(text, occupied, sink, resolved_policy)
+    if resolved_policy.flag_raw_html:
+        lowered_text = text.lower()
+        thymeleaf_index = lowered_text.find("th:utext")
+        while thymeleaf_index >= 0:
+            sink.add(ERROR_CODES["RAW_HTML"], "high", "Thymeleaf utext emits unescaped HTML", thymeleaf_index)
+            thymeleaf_index = lowered_text.find("th:utext", thymeleaf_index + 1)
     format_count = _scan_format_fields(text, occupied, len(tags), sink, resolved_policy)
 
     unsafe = sink.cap_reached or any(finding.severity in ("high", "critical") for finding in sink.findings)

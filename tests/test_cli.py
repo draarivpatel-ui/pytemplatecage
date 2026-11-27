@@ -165,5 +165,13 @@ class CliTests(TemplateCageTestCase):
         self.assertEqual(proc.returncode, 0)
 
 
+    def test_deeply_nested_data_json_is_input_error_not_traceback(self):
+        deep_json = "[" * 1500 + "0" + "]" * 1500
+        proc = run_cli("render", "-", "--data", deep_json, input_data=b"x")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertNotIn(b"RecursionError", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

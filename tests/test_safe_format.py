@@ -275,5 +275,58 @@ class MalformedFormatTests(TemplateCageTestCase):
         self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_UNSAFE_VALUE")
 
 
+class SafeFormatBoundaryRegressionTests(TemplateCageTestCase):
+    def test_field_count_uses_max_tags(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{a}" * 11, {"a": "x"}, max_tags=10)
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_MAX_TAGS")
+
+    def test_long_decimal_width_is_typed_error(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x:" + ("9" * 5000) + "}", {"x": "a"}, max_expression_length=6000)
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_FORMAT_WIDTH")
+
+    def test_mapping_subclass_is_rejected(self):
+        class MappingSubclass(dict):
+            pass
+
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x}", MappingSubclass(x="a"))
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_INVALID_INPUT")
+
+    def test_oversized_nested_spec_value_is_bounded(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x:{width}}", {"x": "a", "width": "9" * 1000})
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_MAX_EXPRESSION_LENGTH")
+
+    def test_oversized_scalar_is_bounded_before_formatting(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x}", {"x": "a" * 101}, max_output_bytes=100)
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_MAX_OUTPUT_BYTES")
+
+
+    def test_object_mapping_keys_are_rejected_without_equality_calls(self):
+        calls = []
+
+        class EvilKey:
+            def __eq__(self, other):
+                calls.append("eq")
+                return False
+
+            def __hash__(self):
+                return 42
+
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x}", {EvilKey(): "bad", "x": "ok"})
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_UNSAFE_VALUE")
+        self.assertEqual(calls, [])
+
+
+    def test_huge_integer_scalar_is_typed_error(self):
+        with self.assertRaises(TemplateCageError) as caught:
+            safe_format("{x}", {"x": 10 ** 5000})
+        self.assertEqual(caught.exception.code, "PYTEMPLATECAGE_UNSAFE_VALUE")
+
+
 if __name__ == "__main__":
     unittest.main()
