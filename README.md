@@ -1,5 +1,7 @@
 # pytemplatecage
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/draarivpatel-ui/pytemplatecage/badge)](https://scorecard.dev/viewer/?uri=github.com/draarivpatel-ui/pytemplatecage)
+
 `pytemplatecage` is a zero-dependency Python library for auditing untrusted
 template text for Server-Side Template Injection and for rendering a small,
 data-only, safe template language without `eval`, `exec`, or attribute access.
